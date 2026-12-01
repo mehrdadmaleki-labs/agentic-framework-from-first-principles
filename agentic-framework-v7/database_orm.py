@@ -33,4 +33,8 @@ with Session(engine) as session:
     else:
         print("No matching agents found.")
 
+
+def get_session():
+    with Session(engine) as session:
+        yield session
     
