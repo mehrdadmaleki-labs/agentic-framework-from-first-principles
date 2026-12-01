@@ -7,6 +7,9 @@ from models import Agent
 
 from pydantic import BaseModel
 
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy import func
+
 class AgentRegistration(BaseModel):
     name: str
     url: str
@@ -63,29 +66,28 @@ def register_agent(
     session: Session = Depends(get_session)
 ):
 
-    # Step 1: Check whether this agent already exists
-    existing = session.get(Agent, agent.name)
-
-    if existing is not None:
-        # We'll introduce updating existing records next
-        raise HTTPException(
-            status_code=409,
-            detail="Agent already registered"
-        )
-
-    # Step 2: Create new Agent ORM object
-    new_agent = Agent(
+    # Step 1: Prepare an INSERT statement
+    stmt = insert(Agent).values(
         name=agent.name,
         url=agent.url,
         capabilities=agent.capabilities
     )
 
-    # Step 3: Add object to session
-    # Hint: session.add(...)
-    session.add(new_agent)
+    # Step 2: Handle an existing agent
+    stmt = stmt.on_conflict_do_update(
+        index_elements=["name"],
+        set_={
+            "url": agent.url,
+            "capabilities": agent.capabilities,
+            "last_seen": func.now()
+        }
+    )
 
-    # Step 4: Commit transaction
-    # Hint: session.commit(...)
+    # Step 3: Execute the statement
+    session.execute(stmt)
+
+    # Step 4: Commit the transaction
+
     session.commit()
 
     return {
