@@ -10,6 +10,8 @@ from pydantic import BaseModel
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy import func
 
+from datetime import datetime, timezone, timedelta
+
 class AgentRegistration(BaseModel):
     name: str
     url: str
@@ -31,34 +33,6 @@ def list_agents(session: Session = Depends(get_session)):
         for agent in all_agents
     ]
 
-@app.get("/discover/{capability}")
-def discover_agent(
-    capability: str,
-    session: Session = Depends(get_session)
-):
-
-    # Step 1: Build SQLAlchemy query
-    stmt = select(Agent).where(
-        Agent.capabilities.contains([capability])
-    )
-
-    # Step 2: Retrieve the first matching agent
-    agent = session.scalar(stmt)
-
-    # Step 3: If agent is None, raise HTTPException(404)
-    if agent is None:
-        raise HTTPException(
-            status_code=404, 
-            detail="agent not found"
-            )
-   
-    return {
-        "name":agent.name,
-        "url": agent.url,
-        "capabilities":agent.capabilities
-    }
-
-    # Step 4: Return name, URL, and capabilities
 
 @app.post("/register")
 def register_agent(
@@ -93,4 +67,63 @@ def register_agent(
     return {
         "status": "success",
         "message": f"Agent {agent.name} registered"
+    }
+
+@app.post("/heartbeat/{agent_name}")
+def heartbeat(
+    agent_name: str,
+    session: Session = Depends(get_session)
+):
+    
+    # Step 1: Find agent by primary key
+    agent = session.get(Agent, agent_name)
+
+    # Step 2: If missing, raise HTTPException(404)
+    if agent is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Agent is missing"
+        )
+
+    # Step 3: Update agent.last_seen
+    
+    agent.last_seen = datetime.now(timezone.utc)
+
+    # Step 4: Commit the transaction
+    session.commit()
+
+    # Step 5: Return confirmation
+    return {
+        "status": "success",
+        "message": f"Heartbeat received from {agent.name}"
+    }
+
+@app.get("/discover/{capability}")
+def discover_agent(
+    capability: str,
+    session: Session = Depends(get_session)
+):
+    HEARTBEAT_TIMEOUT = 15
+
+    cutoff = datetime.now(timezone.utc) - timedelta(
+        seconds=HEARTBEAT_TIMEOUT
+    )
+
+    stmt = select(Agent).where(
+        Agent.capabilities.contains([capability]),
+        Agent.last_seen >= cutoff
+    )
+
+    agent = session.scalar(stmt)
+
+    if agent is None:
+        raise HTTPException(
+            status_code=404,
+            detail="No healthy agent found"
+        )
+
+    return {
+        "name": agent.name,
+        "url": agent.url,
+        "capabilities": agent.capabilities
     }
