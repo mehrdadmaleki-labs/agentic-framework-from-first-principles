@@ -24,5 +24,55 @@ services:
       db:
         condition: service_healthy
 
+  agent-b:
+    build: ./agent_b
+    ports:
+      - "8001:8001"
+    depends_on:
+      registry:
+        condition: service_started
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health', timeout=2)"
+      interval: 5s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+
+  agent-c:
+    build: ./agent_c
+    ports:
+      - "8002:8002"
+    depends_on:
+      registry:
+        condition: service_started
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8002/health', timeout=2)"
+      interval: 5s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+
+  agent-a:
+    build: ./agent_a
+    ports:
+      - "8000:8000"
+    depends_on:
+      registry:
+        condition: service_started
+      agent-b:
+        condition: service_started
+      agent-c:
+        condition: service_started
+
 volumes:
-  postgres_data:
+    postgres_data:

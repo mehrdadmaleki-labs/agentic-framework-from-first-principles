@@ -127,3 +127,7 @@ def discover_agent(
         "url": agent.url,
         "capabilities": agent.capabilities
     }
+
+@app.get("/health")
+def health():
+    return {"status": "healthy", "service": "registry"}
