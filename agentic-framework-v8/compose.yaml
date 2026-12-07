@@ -1,0 +1,28 @@
+services:
+
+  db:
+    image: postgres:18
+    environment:
+      POSTGRES_USER: agentadmin
+      POSTGRES_PASSWORD: devpassword
+      POSTGRES_DB: agent_registry
+    volumes:
+      - postgres_data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U agentadmin -d agent_registry"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  registry:
+    build: ./registry
+    ports:
+      - "8003:8003"
+    environment:
+      DATABASE_URL: postgresql+psycopg://agentadmin:devpassword@db:5432/agent_registry
+    depends_on:
+      db:
+        condition: service_healthy
+
+volumes:
+  postgres_data:
