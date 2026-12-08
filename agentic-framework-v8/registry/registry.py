@@ -131,3 +131,18 @@ def discover_agent(
 @app.get("/health")
 def health():
     return {"status": "healthy", "service": "registry"}
+
+from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
+
+@app.get("/health")
+def health(session: Session = Depends(get_session)):
+    try:
+        session.execute(text("SELECT 1"))
+        return {"status": "healthy", "database": "connected"}
+
+    except SQLAlchemyError:
+        raise HTTPException(
+            status_code=503,
+            detail="Database unavailable"
+        )

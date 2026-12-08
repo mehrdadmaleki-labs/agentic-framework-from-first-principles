@@ -23,6 +23,16 @@ services:
     depends_on:
       db:
         condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8003/health', timeout=2)"
+      interval: 5s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
 
   agent-b:
     build: ./agent_b
@@ -30,7 +40,7 @@ services:
       - "8001:8001"
     depends_on:
       registry:
-        condition: service_started
+        condition: service_healthy
     restart: unless-stopped
     healthcheck:
       test:
@@ -49,7 +59,7 @@ services:
       - "8002:8002"
     depends_on:
       registry:
-        condition: service_started
+        condition: service_healthy
     restart: unless-stopped
     healthcheck:
       test:
@@ -68,11 +78,11 @@ services:
       - "8000:8000"
     depends_on:
       registry:
-        condition: service_started
+        condition: service_healthy
       agent-b:
-        condition: service_started
+        condition: service_healthy
       agent-c:
-        condition: service_started
+        condition: service_healthy
 
 volumes:
     postgres_data:

@@ -34,7 +34,7 @@ async def lifespan(app: FastAPI):
         registration = {
             "name": "calculator",
             "url": "http://agent-b:8001/calculate",
-            "capabilities": ["ADD", "MULTIPLY"]
+            "capabilities": ["ADD", "MULTIPLY", "DIVISION", "SUBTRACT"]
         }
 
         response = await client.post(
@@ -82,6 +82,10 @@ def calculate(data: CalculationRequest):
         result = data.x + data.y
     elif data.op == "MULTIPLY":
         result = data.x * data.y
+    elif data.op == "DIVISION":
+        result = data.x / data.y
+    elif data.op == "SUBTRACT":
+        result = data.x - data.y
     else:
         raise HTTPException(
             status_code=400,
