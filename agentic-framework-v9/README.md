@@ -1,277 +1,215 @@
-# V9 — Reliable Asynchronous Messaging with Redis Streams
+# V9 — Reliable asynchronous tasks with Redis Streams
 
-> **Status:** V9.1 — conceptual foundations and initial Redis CLI experiment. Python producers/consumers, consumer-group recovery, result tracking, and Compose integration are **planned**, not yet implemented.
->
-> **Learning objective:** Understand each layer from first principles, rather than treating Redis as a black box.
+**Goal:** Keep the working V8 principles (Agent A, B, C, PostgreSQL registry, Docker networking, heartbeats), but make task execution *asynchronous*. A client submits a calculation, gets a task ID immediately, and later retrieves the result. If a worker crashes after receiving a message, the message can be reclaimed.
 
-## 1. Why V9 exists: a limitation of V8
+This directory is a **standalone, runnable V9 implementation**, so you do not need to copy files from V8.
 
-In **V8**, a client sent an HTTP request to **Agent A**, which discovered Agent B/C through the registry and waited for that agent to answer. This works well for quick calculations, but long-running work keeps the request open and can fail if an agent crashes or a network timeout occurs.
+## 1. What changed since V8?
+
+| V8 | V9 |
+| --- | --- |
+| Client waits for `POST /task` to finish | `POST /task` returns HTTP **202** and a task ID |
+| Agent A calls B/C over HTTP | Agent A publishes a Redis Stream entry for the selected worker |
+| Work tied to a live HTTP call | Work stays queued in Redis until a worker consumes it |
+| Failure returns a timeout/error | Pending deliveries can be reclaimed and retried |
+| Registry stores agent capabilities | Registry **still** stores agent capabilities and filters stale heartbeats |
+
+## 2. Final architecture — requests **and** responses
+
+```mermaid
+flowchart TB
+    Client["Client on Mac"]
+    subgraph Network["Docker Compose private network"]
+      A["Agent A:8000<br/>API / producer"]
+      R["Registry:8003"]
+      DB[("PostgreSQL:5432<br/>agents, last_seen")]
+      Q[("Redis:6379<br/>Streams and results")]
+      B["Agent B:8001<br/>calculator worker"]
+      C["Agent C:8002<br/>statistics worker"]
+      A -->|"1. GET /discover/op"| R
+      R -->|"2. SELECT healthy agent"| DB
+      DB -.->|"3. Agent registration"| R
+      R -.->|"4. Agent identity"| A
+      A -->|"5. XADD task into chosen stream"| Q
+      Q -.->|"6. Stream ID"| A
+      Q -->|"7a. XREADGROUP calculator"| B
+      Q -->|"7b. XREADGROUP statistics"| C
+      B -->|"8. Result + XACK"| Q
+      C -->|"8. Result + XACK"| Q
+      B -->|"Register + heartbeat every 5 s"| R
+      C -->|"Register + heartbeat every 5 s"| R
+    end
+    Client -->|"POST /task"| A
+    A -.->|"HTTP 202 + task_id"| Client
+    Client -->|"GET /task/task_id"| A
+    A -->|"Read stored result"| Q
+    Q -.->|"Task status / result"| A
+    A -.->|"JSON status / result"| Client
+```
+
+The HTTP registry response contains an agent name and URL. V9 uses the **agent name** to select a Redis stream; it no longer sends the calculation to the registered URL. The URL remains useful for health/debugging and V8-style direct HTTP tests.
+
+## 3. First principles: what Redis actually does
+
+- **Redis server** holds data structures that multiple independent Python processes access over TCP. It is not a Python dictionary shared across processes.
+- **Producer** calls `XADD`, appending a message with an ID to a named stream.
+- **Consumer** calls `XREADGROUP`, which delivers a new entry and adds a reference to the group's pending list (**PEL**).
+- **`XACK`** removes the *pending reference*, not the stream entry. An entry can be retained after acknowledgement.
+- **`XAUTOCLAIM`** gives an old, unacknowledged message to a live worker (15,000 ms minimum idle time in our demo).
+- **Results** are stored separately as Redis hashes under `task:<UUID>`, with a one-day expiry; the streams carry input work, not the finished response.
+
+Redis clients encode commands into the Redis serialization protocol (RESP), send bytes over TCP, and decode replies. Redis Stream field values come back as strings, so workers explicitly convert `x` and `y` to floats.
 
 ```mermaid
 sequenceDiagram
-    participant Client
+    participant U as Client
     participant A as Agent A
+    participant R as Registry / PostgreSQL
+    participant Q as Redis
     participant B as Agent B
-    Client->>A: POST /task {op: ADD, x: 3, y: 5}
-    A->>B: POST /calculate
-    Note over A,B: Agent A waits for the response
-    B-->>A: {result: 8}
-    A-->>Client: {result: 8}
+    U->>A: POST /task {op: ADD, x:3, y:5}
+    A->>R: GET /discover/ADD
+    R-->>A: calculator is healthy
+    A->>Q: HSET task state + XADD tasks:calculator
+    Q-->>A: Stream entry ID
+    A-->>U: HTTP 202 {task_id, status: queued}
+    B->>Q: XREADGROUP tasks:calculator
+    Q-->>B: ADD 3 5
+    Note over B: Computes 8
+    B->>Q: Atomic HSET result + XACK
+    U->>A: GET /task/{task_id}
+    A->>Q: HGETALL task:{task_id}
+    Q-->>A: completed, {result: 8}
+    A-->>U: JSON result
 ```
 
-**V9 idea:** Separate *submitting work* from *executing work*. Agent A places a message into a Redis Stream. A worker reads and processes it independently. The client can retrieve its result later.
+## 4. Files
 
-```mermaid
-flowchart TB
-    Client["Client"] -->|"POST /task"| A["Agent A: producer"]
-    A -->|"XADD: append task"| Stream[("Redis Stream: tasks")]
-    A -.->|"Return task ID promptly"| Client
-    Stream -->|"Worker reads message"| B["Agent B: consumer"]
-    B -->|"Write result and status"| Results[("Result store")]
-    B -->|"XACK: acknowledge"| Stream
-    Client -->|"GET /task/{id}"| A
-    A -->|"Lookup status/result"| Results
-    Results -.->|"Status or result"| A
-    A -.->|"Response"| Client
+```text
+agentic-framework-v9/
+├── compose.yaml                 # Six services plus two persistent volumes
+├── agent_a/
+│   ├── agent_a.py               # POST /task, GET /task/{id}
+│   ├── Dockerfile
+│   └── requirements.txt
+├── registry/
+│   ├── registry.py              # PostgreSQL-backed service registry
+│   ├── Dockerfile
+│   └── requirements.txt
+├── worker/
+│   ├── app.py                   # Shared worker image, configured for B or C
+│   ├── Dockerfile
+│   └── requirements.txt
+└── smoke_test.sh
 ```
 
-*This is the target architecture, not current running V9 code.* A queue does not run Python calculations itself; a worker does.
+Compose runs **six containers**: PostgreSQL, Redis, registry, Agent A, Agent B and Agent C. B and C reuse one worker implementation configured with separate environment variables and task streams.
 
-## 2. First principles: what is Redis?
+## 5. Start and test
 
-**Redis** is a server that primarily stores data in RAM and accepts commands over a network (usually TCP port **6379**). Redis offers data structures such as strings, hashes, lists, sets, sorted sets, and **Streams**. It can also persist data to disk, depending on configuration.
-
-Why a server? Two Python processes do **not** share local variables:
-
-```python
-# Agent A process
-request = {"op": "ADD", "x": 3, "y": 5}
-
-# Agent B process
-# This process cannot directly access Agent A's Python variable.
-```
-
-A separate Redis process provides shared state and a messaging interface:
-
-```mermaid
-flowchart LR
-    A["Agent A: separate Python process"] -->|"Write message over TCP"| R[("Redis server")]
-    R -->|"Read message over TCP"| B["Agent B: separate Python process"]
-```
-
-### Redis vs PostgreSQL in our framework
-
-| Question | PostgreSQL (V7–V8) | Redis (V9) |
-|---|---|---|
-| Main model | Relational tables, SQL, transactions | Key-based data structures and commands |
-| Typical role here | Persistent agent registrations, capabilities, `last_seen` | Task messages, delivery tracking, potentially results |
-| Storage | Disk-backed with memory caching | Primarily memory; optional disk persistence |
-| Built-in stream message operations? | Requires a queue design or extension | Yes: Redis Streams |
-
-**Neither is universally better.** PostgreSQL can implement a job queue too. Redis Streams is chosen here to learn messaging, consumer groups, acknowledgements, and task recovery explicitly.
-
-## 3. Start Redis inside Docker
-
-For the first experiment, we run Redis by itself rather than adding all V8 services immediately.
+**Stop V8 first**, if it is still running, because V9 uses the same host ports (8000–8003). From the V8 directory run `docker compose down` (without `-v`), then change to this V9 directory.
 
 ```bash
-docker run -d \
-  --name agent-redis \
-  -p 6379:6379 \
-  redis:8
+docker compose config -q
+docker compose up --build -d
+docker compose ps
 ```
 
-| Part | First-principles meaning |
-|---|---|
-| `docker run` | Create and start a container from an image |
-| `-d` | Detached mode: terminal returns while Redis keeps running |
-| `--name agent-redis` | Human-readable container name |
-| `-p 6379:6379` | Publish host port 6379 to container port 6379 |
-| `redis:8` | Image name and version tag; **not** the container ID |
+The registry creates the `agents` table on startup for this educational demo. PostgreSQL and Redis have **separate persistent Docker volumes**. No `.env` file is required here: Compose injects the environment variables.
 
-Open the client **inside the running container**:
+Submit a calculation:
 
 ```bash
-docker exec -it agent-redis redis-cli
+curl -i -X POST http://127.0.0.1:8000/task \
+  -H 'Content-Type: application/json' \
+  -d '{"x":3,"y":5,"op":"ADD"}'
 ```
 
-- `docker exec` starts a command in an existing container.
-- `-i` keeps standard input attached; `-t` allocates a terminal.
-- `redis-cli` is a **client program**; the Redis server is a **different process**.
+Example response (**202 Accepted**):
 
-Inside `redis-cli`:
-
-```redis
-PING
+```json
+{"task_id":"YOUR-UUID-HERE","status":"queued","poll":"/task/YOUR-UUID-HERE"}
 ```
 
-Expected answer: `PONG`. This confirms that the client can send a command and receive a server response.
+Use the returned ID:
 
-> **Persistence caveat:** This introductory `docker run` does not configure a named data volume or explicit persistence guarantees. We will address durable task storage and failure scenarios when integrating Compose.
-
-## 4. Redis data: a key-value store with richer structures
-
-A simple string key:
-
-```redis
-SET task:123 pending
-GET task:123
+```bash
+curl http://127.0.0.1:8000/task/YOUR-UUID-HERE
 ```
 
-This stores and retrieves one value. But a task system needs *many* messages in sequence, distinct message IDs, and a way to track their consumption. That's where Streams help.
+Expected eventual response:
 
-### What is a Redis Stream?
-
-A Stream is an append-ordered sequence of **entries**. Each entry contains an **ID** and **field–value pairs**.
-
-```mermaid
-flowchart TB
-    S[("Redis Stream: tasks")]
-    S --> M1["ID 1000-0 | op=ADD, x=3, y=5"]
-    S --> M2["ID 1001-0 | op=MEAN, x=3, y=5"]
-    S --> M3["ID 1002-0 | op=MULTIPLY, x=4, y=6"]
+```json
+{"task_id":"YOUR-UUID-HERE","status":"completed","op":"ADD","result":{"result":8.0}}
 ```
 
-The IDs above are **illustrative**. Automatically generated IDs normally have a millisecond-time component and sequence component, for example `1765000000000-0`.
+Check every operation using the included smoke test (requires `bash`, `curl` and `python3`):
 
-### Append a task: `XADD`
-
-Inside `redis-cli`:
-
-```redis
-XADD tasks * op ADD x 3 y 5
+```bash
+./smoke_test.sh
 ```
 
-| Token | Meaning |
-|---|---|
-| `XADD` | Append an entry to a Stream |
-| `tasks` | Stream key; Redis creates it if needed |
-| `*` | Ask Redis to generate the entry ID |
-| `op ADD` | Field `op` with value `ADD` |
-| `x 3` / `y 5` | Two more field–value pairs |
+It submits `ADD`, `SUBTRACT`, `MULTIPLY`, `DIVISION`, `MEAN` and `MAX` for `(3, 5)`. Division returns `0.6`; the mean returns `4.0`. Division by zero returns task status `failed` with an error message instead of crashing the worker.
 
-Redis returns the new entry ID. **Redis does not automatically calculate `3 + 5`.** It only stores the task message.
+Inspect the services and Redis group:
 
-### Inspect messages: `XRANGE`
-
-```redis
-XRANGE tasks - +
+```bash
+docker compose logs -f agent-a agent-b agent-c
+# Another terminal:
+docker compose exec redis redis-cli XINFO GROUPS tasks:calculator
+docker compose exec redis redis-cli XPENDING tasks:calculator workers
+curl http://127.0.0.1:8003/agents
 ```
 
-- `-`: start at the smallest possible ID.
-- `+`: end at the largest possible ID.
-- Here it returns **all currently retained stream entries**.
-
-Append a second task and inspect again:
-
-```redis
-XADD tasks * op MEAN x 3 y 5
-XRANGE tasks - +
-```
-
-**Important:** The values `3` and `5` were sent as Redis protocol arguments, not typed Python integers. A Python consumer must parse them into suitable numeric types.
-
-## 5. What travels on the wire? Python → Redis → Python
-
-The Python dictionary is **not** transmitted as an in-memory Python object. A Redis client library encodes a Redis command into **RESP** (Redis Serialization Protocol), sends bytes over a **TCP socket**, then decodes Redis's response.
-
-```mermaid
-flowchart TD
-    P["Python data: {'op':'ADD','x':3,'y':5}"]
-    E["Redis client: convert data into XADD command arguments"]
-    S["RESP: serialized protocol bytes"]
-    T["TCP socket: deliver bytes"]
-    R[("Redis server: parse command and append entry")]
-    T2["TCP response bytes: entry ID or message data"]
-    D["Python client: decode bytes into Python values"]
-    W["Worker: parse numbers and compute 3 + 5 = 8"]
-    P --> E --> S --> T --> R --> T2 --> D --> W
-```
-
-This parallels V1–V2 (Python values → serialization → bytes → TCP → decoding), except Redis provides a ready-made server and command protocol. The exact encoding/decoding behavior in Python will depend on our Redis client configuration.
-
-## 6. Why read/acknowledge are separate operations
-
-A simple read is not enough for failure recovery. A consumer might **receive** a task but crash **before completing** it.
-
-Redis consumer groups let multiple workers divide work and track messages delivered but not yet acknowledged.
-
-| Command | Role |
-|---|---|
-| `XREADGROUP` | Read through a consumer group; newly delivered messages become pending |
-| `XACK` | Acknowledge successful processing for that group; remove from its pending list |
-| `XAUTOCLAIM` | Allow another worker to claim messages that have been pending for sufficiently long |
+## 6. Failure recovery (what the queue adds)
 
 ```mermaid
 sequenceDiagram
-    participant A as Agent A (producer)
-    participant R as Redis Stream / consumer group
-    participant B as Agent B (consumer)
-    participant C as Recovery worker
-    A->>R: XADD task: ADD 3 5
-    R-->>A: Entry ID
-    B->>R: XREADGROUP
-    R-->>B: Task
-    Note over B: Crash before result or XACK
-    Note over R: Task remains pending
-    C->>R: XAUTOCLAIM stale pending task
-    R-->>C: Same task
-    C->>C: Compute result = 8
-    C->>R: Save result
-    C->>R: XACK entry ID
-    Note over R: No longer pending for this group
+    participant U as Client
+    participant A as Agent A
+    participant R as Registry
+    participant Q as Redis
+    participant B as Agent B
+    participant B2 as Replacement Agent B
+    U->>A: POST /task ADD
+    A->>R: Discover calculator
+    R-->>A: Calculator available
+    A->>Q: XADD task
+    A-->>U: HTTP 202 task_id
+    B->>Q: XREADGROUP
+    Q-->>B: Task delivered, now pending
+    Note over B: Worker crashes before acknowledgement
+    Note over Q: Pending entry survives worker crash
+    Note over R: Heartbeat expires after 15s
+    Note over B2: Worker starts / resumes
+    B2->>Q: XAUTOCLAIM after 15s idle
+    Q-->>B2: Unacknowledged task
+    Note over B2: Calculate and save result
+    B2->>Q: HSET result + XACK atomically
+    U->>A: GET /task/{task_id}
+    A->>Q: HGETALL result
+    Q-->>A: completed
+    A-->>U: Result
 ```
 
-**Important limits:**
+Our worker checks for stale pending tasks and claims them with `XAUTOCLAIM`. The result write and `XACK` execute in the **same Redis transaction** (`MULTI/EXEC` via a Python pipeline), so a crash before this transaction leaves a recoverable pending entry; after it, both result and acknowledgement exist.
 
-- `XACK` does **not** delete the underlying stream entry by itself.
-- A worker can finish a task and crash *before* acknowledging it. Another worker may then process it again: **at-least-once**, not exactly-once, processing.
-- We'll use **idempotency** (safe handling of repeated task IDs), task-state storage, and recovery logic to make this robust.
-- A Stream is not an unlimited archive: retention and memory use need management.
-
-## 7. CLI experiment checklist
-
-Run in `redis-cli`:
-
-```redis
-PING
-XADD tasks * op ADD x 3 y 5
-XADD tasks * op MEAN x 3 y 5
-XRANGE tasks - +
-```
-
-Expected observations:
-
-1. `PING` returns `PONG`.
-2. Each `XADD` returns a distinct message ID.
-3. `XRANGE` shows both tasks and their fields.
-4. **No calculation occurs yet**: we have not written a worker.
-
-Useful Docker commands:
+To observe queued work manually:
 
 ```bash
-docker ps                         # See running containers
-docker logs agent-redis           # Inspect Redis server output
-docker stop agent-redis           # Stop the container
-docker start agent-redis          # Restart the same container
+docker compose stop agent-b
+# Existing healthy discovery will become stale after 15s.
+# For a controlled queue-recovery test, first submit a task WHILE Agent B is
+# still healthy, then stop Agent B before it completes (e.g. inject a delay).
+docker compose start agent-b
 ```
 
-## 8. Evolution and next milestones
+**Important:** Simply stopping an idle worker and submitting after 15 seconds yields 404 at discovery; that's **correct**, but it tests heartbeat filtering rather than queue recovery. For a deterministic crash-during-processing test you need to deliberately pause processing before `XACK` and kill the worker. The default operations are too fast to reliably interrupt.
 
-| Stage | Goal | Status |
-|---|---|---|
-| **V9.1** | Redis fundamentals, Docker, `PING` / `XADD` / `XRANGE` | Explained; CLI test to verify |
-| V9.2 | Minimal Python producer and consumer; bytes and RESP | Next |
-| V9.3 | Agent A publishes tasks instead of waiting for Agent B/C | Planned |
-| V9.4 | Agents B/C read their supported task types | Planned |
-| V9.5 | Task IDs, status, result retrieval | Planned |
-| V9.6 | Consumer groups, acknowledgements, redelivery, idempotency | Planned |
-| V9.7 | Full Docker Compose integration, failure tests and final README | Planned |
+## 7. Honest boundaries and what comes next
 
-### Keep the design distinction clear
+This version implements a **working educational pipeline**, not production-guaranteed exactly-once execution. It supports queued tasks, consumer-group acknowledgements, stale-message claiming, polling, task state and a Redis AOF volume. The worker's calculations have no external side effects; duplicate execution of a pure calculation is harmless. Real financial or external actions would need more explicit idempotency controls.
 
-- **V8:** A service **calls** another service over HTTP and waits for a response.
-- **V9:** A service **submits work** to a stream; an independent worker processes it, and the client retrieves the result later.
+Other deliberate limitations: result hashes expire after one day; a queue may grow without stream trimming; Redis persistence settings do not guarantee zero data loss; worker `/health` confirms HTTP responsiveness but not queue-consumer liveness; schema migration and auth are not implemented. Because Agent A checks the registry **before** queuing, new tasks for an unhealthy agent are rejected instead of remaining indefinitely queued.
 
-The next implementation is intentionally small: one **Python producer** appending a task and one **Python consumer** reading it. We will inspect serialization, TCP/RESP, message IDs, and the transition from Redis field values back to Python types before integrating FastAPI or the other Docker containers.
+**V10:** Replace the fixed `op` selection with an LLM-powered planner that maps natural-language requests onto registered capabilities. Keep Redis, PostgreSQL and the V9 worker model underneath.
