@@ -1,0 +1,125 @@
+services:
+  db:
+    image: postgres:18
+    environment:
+      POSTGRES_USER: agentadmin
+      POSTGRES_PASSWORD: devpassword
+      POSTGRES_DB: agent_registry
+    volumes:
+      - postgres_data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U agentadmin -d agent_registry"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:8
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  registry:
+    build: ./registry
+    environment:
+      DATABASE_URL: postgresql+psycopg://agentadmin:devpassword@db:5432/agent_registry
+    ports:
+      - "8003:8003"
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8003/health', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  agent-b:
+    build: ./worker
+    environment:
+      AGENT_NAME: calculator
+      AGENT_URL: http://agent-b:8001/calculate
+      CAPABILITIES: ADD,SUBTRACT,MULTIPLY,DIVISION
+      STREAM_NAME: tasks:calculator
+      PORT: "8001"
+      REGISTRY_URL: http://registry:8003
+      REDIS_URL: redis://redis:6379/0
+    ports:
+      - "8001:8001"
+    depends_on:
+      registry:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    command: ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8001"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  agent-c:
+    build: ./worker
+    environment:
+      AGENT_NAME: statistics
+      AGENT_URL: http://agent-c:8002/statistics
+      CAPABILITIES: MEAN,MAX
+      STREAM_NAME: tasks:statistics
+      PORT: "8002"
+      REGISTRY_URL: http://registry:8003
+      REDIS_URL: redis://redis:6379/0
+    ports:
+      - "8002:8002"
+    depends_on:
+      registry:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    command: ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8002"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8002/health', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  agent-a:
+    build: ./agent_a
+    environment:
+      REGISTRY_URL: http://registry:8003
+      REDIS_URL: redis://redis:6379/0
+    ports:
+      - "8000:8000"
+    depends_on:
+      registry:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      agent-b:
+        condition: service_healthy
+      agent-c:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  ollama:
+    image: ollama/ollama
+    ports:
+      - "127.0.0.1:11435:11434"
+    volumes:
+      - ollama_models:/root/.ollama
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+  redis_data:
+  ollama_models:
