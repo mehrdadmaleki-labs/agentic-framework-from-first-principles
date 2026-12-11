@@ -94,9 +94,12 @@ services:
     environment:
       REGISTRY_URL: http://registry:8003
       REDIS_URL: redis://redis:6379/0
+      OLLAMA_URL: http://ollama:11434
     ports:
       - "8000:8000"
     depends_on:
+      ollama:
+        condition: service_started
       registry:
         condition: service_healthy
       redis:

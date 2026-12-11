@@ -1,6 +1,41 @@
 from typing import Literal
 from pydantic import BaseModel
 
+import math
+import re
+from collections import Counter
+
+def validate_plan(message: str, plan: TaskPlan) -> TaskPlan:
+
+    # 1. Reject non-finite numbers
+    if not math.isfinite(plan.x) or not math.isfinite(plan.y):
+        raise ValueError("Operands must be finite numbers")
+
+    # 2. Reject division by zero
+    if plan.op == "DIVISION" and plan.y == 0:
+        raise ValueError("Division by zero")
+
+    # 3. Extract numbers from the user's request
+    numbers = [
+        float(n)
+        for n in re.findall(
+            r"(?<![\w.])[-+]?\d+(?:\.\d+)?",
+            message
+        )
+    ]
+
+    # 4. Require exactly two operands for our toy framework
+    if len(numbers) != 2:
+        raise ValueError("Expected exactly two numbers")
+
+    # 5. Check that the LLM did not invent or change operands
+    if Counter(numbers) != Counter([plan.x, plan.y]):
+        raise ValueError("LLM changed the supplied numbers")
+
+    return plan
+
+
+
 class TaskPlan(BaseModel):
     op: Literal[
         "ADD",
@@ -52,7 +87,9 @@ async def create_plan(message: str) -> TaskPlan:
 
         content = response.json()["message"]["content"]
 
-        return TaskPlan.model_validate_json(content)
+        plan = TaskPlan.model_validate_json(content)
+
+        return validate_plan(message, plan)
 
 
 if __name__ == "__main__":

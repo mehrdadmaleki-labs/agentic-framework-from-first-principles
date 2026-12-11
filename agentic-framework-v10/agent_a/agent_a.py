@@ -16,6 +16,7 @@ STREAMS = {"calculator": "tasks:calculator", "statistics": "tasks:statistics"}
 RESULT_TTL_SECONDS = 86400
 
 
+
 class TaskRequest(BaseModel):
     x: float
     y: float
@@ -86,3 +87,38 @@ async def get_task(task_id: str):
     if "error" in entry:
         output["error"] = entry["error"]
     return output
+
+
+from planner import create_plan
+from pydantic import ValidationError
+
+
+class NaturalTaskRequest(BaseModel):
+    message: str
+
+
+@app.post("/natural-task", status_code=202)
+async def natural_task(data: NaturalTaskRequest):
+
+    # Step 1: Ask Llama to create a structured plan
+    try:
+        plan = await create_plan(data.message)
+
+    except (httpx.HTTPError, ValidationError, ValueError, KeyError) as error:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Could not create a valid plan: {str(error)}"
+        )
+
+    # Step 2: Check basic semantic validity
+    if plan.op == "DIVISION" and plan.y == 0:
+        raise HTTPException(
+            status_code=422,
+            detail="Division by zero"
+        )
+
+    # Step 3: Convert the plan to our existing TaskRequest
+    task = TaskRequest(**plan.model_dump())
+
+    # Step 4: Reuse the V9 queue-based task submission
+    return await submit_task(task)
